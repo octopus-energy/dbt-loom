@@ -291,7 +291,46 @@ class dbtLoom(dbtPlugin):
                 if value.package_name not in manifest_reference.excluded_packages
             }
 
-            loom_nodes = convert_model_nodes_to_model_node_args(filtered_nodes)
+            # Build a mapping of old unique_id -> new unique_id for ALL nodes in the manifest
+            # This ensures internal dependencies between nodes are properly rewritten
+            unique_id_mapping = {}
+            for old_unique_id in manifest.get("nodes", {}).keys():
+                # Extract components of the old unique_id
+                parts = old_unique_id.split(".")
+                resource_type = parts[0]
+                old_package_name = parts[1]
+                name_parts = ".".join(parts[2:])
+                
+                # Build new unique_id with project name instead of package name
+                new_unique_id = f"{resource_type}.{manifest_name}.{name_parts}"
+                unique_id_mapping[old_unique_id] = new_unique_id
+
+            # Override package_name and unique_id with the project name (manifest_name) to support
+            # cross-project references for models that originate from packages
+            remapped_nodes = {}
+            for old_unique_id, node in filtered_nodes.items():
+                # Update depends_on.nodes to use new unique_ids
+                updated_depends_on_nodes = []
+                if node.depends_on and node.depends_on.nodes:
+                    updated_depends_on_nodes = [
+                        unique_id_mapping.get(dep_id, dep_id)
+                        for dep_id in node.depends_on.nodes
+                    ]
+                
+                # Get the node data and update it (use by_alias to preserve field names like 'schema')
+                node_data = node.dict(by_alias=True) if hasattr(node, 'dict') else node.model_dump(by_alias=True)
+                node_data['package_name'] = manifest_name
+                node_data['unique_id'] = unique_id_mapping[old_unique_id]
+                if node.depends_on:
+                    node_data['depends_on']['nodes'] = updated_depends_on_nodes
+                
+                # Create a new ManifestNode with updated data to trigger validators
+                updated_node = ManifestNode(**node_data)
+                
+                # Store node with new unique_id as key
+                remapped_nodes[updated_node.unique_id] = updated_node
+
+            loom_nodes = convert_model_nodes_to_model_node_args(remapped_nodes)
 
             self.models.update(loom_nodes)
 
